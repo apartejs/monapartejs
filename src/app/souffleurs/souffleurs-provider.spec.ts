@@ -711,3 +711,48 @@ describe('the status of a turn whose model is already loaded', () => {
     expect(getSouffleurStatus().status).toBe('generating');
   });
 });
+
+describe('the GPU lost under the model (28/11, Nothing Phone (3a))', () => {
+  const withGpu = () =>
+    vi.stubGlobal('navigator', { gpu: { requestAdapter: async () => ({}) }, language: 'fr' });
+
+  it('the engine saying the GPU is lost puts this device on the CPU, now and at the next starts', async () => {
+    withGpu();
+    const first = await load();
+    expect(await first.detectComputeDevice()).toBe('webgpu');
+    FakeWorker.last!.reply({ type: 'gpu-lost' });
+    expect(await first.detectComputeDevice()).toBe('wasm');
+    expect(lsStore.get(first.GPU_LOST_KEY)).toBe('1');
+
+    vi.resetModules();
+    const second = await load();
+    expect(await second.detectComputeDevice()).toBe('wasm');
+  });
+
+  it('the status says WASM (CPU) from then on, even for the turn that was running on WebGPU', async () => {
+    withGpu();
+    const { SouffleursProvider } = await load();
+    const { getSouffleurStatus } = await import('./status');
+    void ((await SouffleursProvider.chat(REQUEST)) as ReadableStream).getReader();
+    await tick();
+    const worker = FakeWorker.last!;
+    const id = worker.sentIds('chat')[0];
+    worker.reply({ type: 'gpu-lost' });
+    expect(getSouffleurStatus().device).toBe('wasm');
+    worker.reply({ type: 'ready', id, adapter: 'souffleur-chat', ms: 0 });
+    worker.reply({
+      type: 'done',
+      id,
+      usage: { inputTokens: 1, outputTokens: 1, ttftMs: 1, durationMs: 1 },
+    });
+    await tick();
+    expect(getSouffleurStatus().device).toBe('wasm');
+  });
+
+  it('the key set by hand forces the CPU on a device whose GPU answers', async () => {
+    withGpu();
+    lsStore.set('bp.souffleurs.gpuLost', '1');
+    const { detectComputeDevice } = await load();
+    expect(await detectComputeDevice()).toBe('wasm');
+  });
+});

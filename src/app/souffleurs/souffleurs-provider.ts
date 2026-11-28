@@ -38,7 +38,11 @@ import {
 import { createDefaultEngine } from './engine/wllama-engine';
 import { adapterRole, getSouffleurManifest, type SouffleurRole } from './manifest';
 import { ProgressAggregator } from './progress-aggregator';
-import { getSouffleurStatus, setSouffleurStatus, type SouffleurStatusState } from './status';
+import {
+  getSouffleurStatus,
+  setSouffleurStatus as publishStatus,
+  type SouffleurStatusState,
+} from './status';
 import type { SouffleurFileRef } from './wire/system-prompt';
 import {
   lfm3SystemPrompt,
@@ -101,9 +105,35 @@ let _device: ComputeDevice | null = null;
 let _loadedAdapter: AdapterName | null = null;
 const _pending = new Map<number, PendingHandlers>();
 
+/**
+ * Set once WebGPU died under the model on this device (28/11, a Nothing Phone (3a) under Chrome): it then runs on the
+ * CPU, at every start. Set by hand, it forces the CPU; removed, the next start tries WebGPU again.
+ */
+export const GPU_LOST_KEY = 'bp.souffleurs.gpuLost';
+
+/**
+ * The status, with the device this one runs on now: an operation reads its device once, as it starts, and the GPU
+ * lost under it would otherwise be said as WebGPU again when it ends.
+ */
+function setStatus(next: SouffleurStatusState): void {
+  publishStatus(
+    next.device && _device && next.device !== _device ? { ...next, device: _device } : next,
+  );
+}
+
 function attach(engine: EngineLike): EngineLike {
   engine.onmessage = (event: { data: WorkerToMain }) => {
     const msg = event.data;
+    if (msg.type === 'gpu-lost') {
+      _device = 'wasm';
+      try {
+        localStorage.setItem(GPU_LOST_KEY, '1');
+      } catch {
+        /* storage unavailable: the CPU for this session only */
+      }
+      setStatus({ ...getSouffleurStatus(), device: 'wasm' });
+      return;
+    }
     const handlers = _pending.get(msg.id);
     switch (msg.type) {
       case 'progress':
@@ -147,6 +177,11 @@ export function __setEngineForTests(engine: EngineLike | null): void {
 /** ACTUAL WebGPU detection (requestAdapter, not just `'gpu' in navigator`). */
 export async function detectComputeDevice(): Promise<ComputeDevice> {
   if (_device) return _device;
+  try {
+    if (localStorage.getItem(GPU_LOST_KEY)) return (_device = 'wasm');
+  } catch {
+    /* storage unavailable: ask the GPU */
+  }
   try {
     const gpu = (navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown> } }).gpu;
     const adapter = gpu ? await gpu.requestAdapter() : null;
@@ -382,7 +417,7 @@ export const SouffleursProvider: AparteAIProvider = {
           closed = true;
           controller.close();
         };
-        setSouffleurStatus({
+        setStatus({
           status: _loadedAdapter === CALLER_ADAPTER ? 'generating' : 'loading',
           device,
         });
@@ -404,7 +439,7 @@ export const SouffleursProvider: AparteAIProvider = {
                   resolved.markSeen();
                   // Loaded (or found loaded): the turn generates — not 'loading' until its end after an expert
                   // or a description ran.
-                  if (!closed) setSouffleurStatus({ status: 'generating', device });
+                  if (!closed) setStatus({ status: 'generating', device });
                 },
                 onChunk: (delta) => {
                   raw += delta;
@@ -413,7 +448,7 @@ export const SouffleursProvider: AparteAIProvider = {
                 // aparté has no event for a call still being written: the status carries it, and the chat page
                 // shows its waiting dots until `done` brings the call (and its card).
                 onToolStart: (tool) => {
-                  if (!closed) setSouffleurStatus({ status: 'generating', device, tool });
+                  if (!closed) setStatus({ status: 'generating', device, tool });
                 },
                 onDone: (usage, calls = []) => {
                   const answered = !closed && calls.length === 0;
@@ -440,14 +475,14 @@ export const SouffleursProvider: AparteAIProvider = {
                     }
                   }
                   emit({ type: 'done', usage });
-                  setSouffleurStatus({ status: 'ready', device });
+                  setStatus({ status: 'ready', device });
                   finish();
                   if (answered) readAhead(files, request.messages, tools, device, resolved.files);
                   resolve();
                 },
                 onError: (message) => {
                   emit({ type: 'error', message });
-                  setSouffleurStatus({ status: 'error', message, device });
+                  setStatus({ status: 'error', message, device });
                   finish();
                   resolve();
                 },
@@ -472,7 +507,7 @@ export const SouffleursProvider: AparteAIProvider = {
         // close() (both would throw). The `_pending` handler stays in place
         // so that the worker's `done`/`error` resolves the queue (`_chain`).
         closed = true;
-        setSouffleurStatus({ status: 'ready', device });
+        setStatus({ status: 'ready', device });
         getWorker().postMessage({ type: 'abort' } satisfies MainToWorker);
       },
     });
@@ -506,18 +541,18 @@ export const SouffleursProvider: AparteAIProvider = {
           _pending.set(id, {
             onProgress: (p) => {
               const progress = aggregator.push(p);
-              setSouffleurStatus({ status: 'downloading', progress, device });
+              setStatus({ status: 'downloading', progress, device });
               onProgress({ status: 'downloading', file: p.file, progress });
             },
             onReady: () => {
               _pending.delete(id);
               resolved.markSeen();
-              setSouffleurStatus({ status: 'ready', device });
+              setStatus({ status: 'ready', device });
               onProgress({ status: 'ready', progress: 100 });
               resolve();
             },
             onError: (message) => {
-              setSouffleurStatus({ status: 'error', message, device });
+              setStatus({ status: 'error', message, device });
               onProgress({ status: 'error', message });
               reject(new Error(message));
             },
@@ -552,7 +587,7 @@ export const SouffleursProvider: AparteAIProvider = {
     } catch {
       // cache unavailable: nothing to erase
     }
-    setSouffleurStatus({ status: 'not-downloaded' });
+    setStatus({ status: 'not-downloaded' });
   },
 };
 
@@ -600,7 +635,7 @@ export async function describeImage(blob: Blob, question: string): Promise<strin
   const { setFiles } = (await resolveAdapterFiles(CALLER_ADAPTER)).files;
   const debug = isDebug();
 
-  setSouffleurStatus({ status: 'loading', device });
+  setStatus({ status: 'loading', device });
   return enqueue(
     () =>
       new Promise<string>((resolve, reject) => {
@@ -609,8 +644,8 @@ export async function describeImage(blob: Blob, question: string): Promise<strin
         let text = '';
         _pending.set(id, {
           onProgress: (p) =>
-            setSouffleurStatus({ status: 'downloading', progress: aggregator.push(p), device }),
-          onReady: () => setSouffleurStatus({ status: 'generating', device }),
+            setStatus({ status: 'downloading', progress: aggregator.push(p), device }),
+          onReady: () => setStatus({ status: 'generating', device }),
           onChunk: (delta) => {
             text += delta;
           },
@@ -619,13 +654,13 @@ export async function describeImage(blob: Blob, question: string): Promise<strin
             // Conservative: the description may have loaded the base without the set (a manifest without
             // one). With the set, the next turn finds its adapter at once and says so at its `ready`.
             _loadedAdapter = null;
-            setSouffleurStatus({ status: 'ready', device });
+            setStatus({ status: 'ready', device });
             resolve(text.trim());
           },
           onError: (message) => {
             _pending.delete(id);
             _loadedAdapter = null;
-            setSouffleurStatus({ status: 'error', message, device });
+            setStatus({ status: 'error', message, device });
             reject(new Error(message));
           },
         });
@@ -663,9 +698,9 @@ export async function warmCaller(enabledToolNames: readonly string[]): Promise<v
         // status carries the device the slow-device hint needs. Back to 'ready'
         // only if no chat turn has taken the status over in the meantime.
         const preparing: SouffleurStatusState = { status: 'loading', device };
-        setSouffleurStatus(preparing);
+        setStatus(preparing);
         const settle = () => {
-          if (getSouffleurStatus() === preparing) setSouffleurStatus({ status: 'ready', device });
+          if (getSouffleurStatus() === preparing) setStatus({ status: 'ready', device });
           resolve();
         };
         const id = _nextId++;
@@ -796,7 +831,7 @@ export async function runExecutor(
   const prompt = JSON.stringify(messages, null, 1);
   // Visible cycle (mascot/badge): loading during the swap, generating while
   // the executor produces output, ready on return.
-  setSouffleurStatus({ status: 'loading', device });
+  setStatus({ status: 'loading', device });
   return enqueue(
     () =>
       new Promise<ExecutorResult>((resolve, reject) => {
@@ -815,18 +850,18 @@ export async function runExecutor(
         // interrupts whatever is generating, which is this executor.
         const onAbort = () => {
           getWorker().postMessage({ type: 'abort' } satisfies MainToWorker);
-          setSouffleurStatus({ status: 'ready', device });
+          setStatus({ status: 'ready', device });
           reject(abortError());
         };
         opts.signal?.addEventListener('abort', onAbort, { once: true });
         const settle = () => opts.signal?.removeEventListener('abort', onAbort);
         _pending.set(id, {
           onProgress: (p) => {
-            if (!p.done) setSouffleurStatus({ status: 'downloading', device });
+            if (!p.done) setStatus({ status: 'downloading', device });
           },
           onReady: () => {
             resolved.markSeen();
-            setSouffleurStatus({ status: 'generating', device });
+            setStatus({ status: 'generating', device });
           },
           onChunk: (delta) => {
             raw += delta;
@@ -834,7 +869,7 @@ export async function runExecutor(
           },
           onDone: (usage) => {
             settle();
-            setSouffleurStatus({ status: 'ready', device });
+            setStatus({ status: 'ready', device });
             if (isDebug()) {
               // Same traces as the caller: without them a "code crashed"
               // tool error is undiagnosable (seen 2026-08-28, jsPDF.text).
@@ -845,7 +880,7 @@ export async function runExecutor(
           },
           onError: (message) => {
             settle();
-            setSouffleurStatus({ status: 'error', message, device });
+            setStatus({ status: 'error', message, device });
             reject(new Error(message));
           },
         });
