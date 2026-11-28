@@ -7,7 +7,13 @@
     <meta charset="utf-8" />
     <title>Monaparté — an AI assistant that runs in your browser</title>
     <base href="/" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- `interactive-widget=resizes-content`: the on-screen keyboard shrinks the page (and 100dvh with it), so the
+         composer stays above the keyboard. Chrome's default only shrinks the visual viewport: the page kept its height
+         and the composer sat under the keyboard (28/11, Nothing Phone (3a)). -->
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, interactive-widget=resizes-content"
+    />
 
     <!-- ── What search engines read ─────────────────────────────────────────
        The description is the one sentence Google shows under the title: it says
