@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CacheManager } from '@wllama/wllama';
 import type { MainToWorker, WorkerToMain } from '../worker-protocol';
 import type { LlamaTimings } from './llama-wire';
 import {
+  LOAD_PARAMS_KEY,
   TOOL_CALL_MARKERS,
   WllamaEngine,
   cacheManagerBlobCache,
@@ -802,6 +803,34 @@ describe('WllamaEngine — a crashed WASM, and the GPU lost under it (28/11, Not
     await settled(2, 'done');
     expect(instances).toHaveLength(2);
     expect(onCpu(instances[1])).toBe(true);
+  });
+});
+
+describe('WllamaEngine — load parameters set by a test on the device (28/11)', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const storage = (value: string | null) =>
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => (k === LOAD_PARAMS_KEY ? value : null),
+    });
+
+  it('go over the engine’s own', async () => {
+    storage('{"n_ubatch":128,"n_batch":128,"n_parallel":1}');
+    const { instances, settled, send } = setup();
+    send(prepare(1));
+    await settled(1, 'ready');
+    expect(instances[0].loads[0].params).toMatchObject({
+      n_ubatch: 128,
+      n_batch: 128,
+      n_parallel: 1,
+    });
+  });
+
+  it('a value that is not a JSON object changes nothing', async () => {
+    storage('128');
+    const { instances, settled, send } = setup();
+    send(prepare(1));
+    await settled(1, 'ready');
+    expect(instances[0].loads[0].params['n_batch']).toBe(512);
   });
 });
 

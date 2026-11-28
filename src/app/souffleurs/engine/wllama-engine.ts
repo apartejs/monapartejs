@@ -67,6 +67,27 @@ function isCrash(err: unknown): boolean {
   return CRASHED.test(err instanceof Error ? err.message : String(err));
 }
 
+/**
+ * Load parameters a test puts over the engine's own (JSON in localStorage), the way `bp.souffleurs.baseUrl` points
+ * at local weights: what holds a phone's GPU (28/11, Adreno: VK_ERROR_DEVICE_LOST while the warm-up was read) is
+ * measured on the device, without a build per try. Unset, nothing changes.
+ */
+export const LOAD_PARAMS_KEY = 'bp.souffleurs.loadParams';
+
+function loadOverrides(): Record<string, unknown> {
+  try {
+    const raw = localStorage.getItem(LOAD_PARAMS_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      console.warn('[souffleurs.engine] load parameters overridden from localStorage', parsed);
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    /* storage unavailable or not JSON: the engine's own parameters */
+  }
+  return {};
+}
+
 /** One tile per image, as the ONNX path did by default: multi-tile took 43–98 s on the M5. */
 export const IMAGE_MAX_TOKENS = 256;
 
@@ -545,6 +566,7 @@ export class WllamaEngine implements EngineLike {
             }
           : { n_ctx: N_CTX }),
         ...(mmproj ? { image_max_tokens: IMAGE_MAX_TOKENS } : {}),
+        ...loadOverrides(),
       });
     } catch (err) {
       // Its worker and WASM heap would otherwise stay alive, and retries pile them up.
@@ -908,6 +930,16 @@ export function createDefaultEngine(baseUrl: string): WllamaEngine {
     createWllama,
     cache: cacheManagerBlobCache(),
     baseUrl,
-    slots: cacheManagerSlotStore(),
+    // `bp.souffleurs.noSlotSave` set by a test: the warm-up is neither restored nor saved — the save reads the whole
+    // slot back from the GPU, where a phone lost its WebGPU device (28/11, Adreno).
+    ...(noSlotSave() ? {} : { slots: cacheManagerSlotStore() }),
   });
+}
+
+function noSlotSave(): boolean {
+  try {
+    return !!localStorage.getItem('bp.souffleurs.noSlotSave');
+  } catch {
+    return false;
+  }
 }
