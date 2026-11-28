@@ -109,7 +109,12 @@ export type WorkerToMain =
       /** `chat` only: the calls the template's parser found, arguments as streamed (a JSON string). */
       toolCalls?: { name: string; arguments: string }[];
     }
-  | { type: 'error'; id: number; message: string };
+  | { type: 'error'; id: number; message: string }
+  /**
+   * The GPU died under the model (WebGPU's device lost): the engine runs everything on the CPU from now on, and the
+   * provider remembers it for this device.
+   */
+  | { type: 'gpu-lost' };
 
 /** What the provider talks to: the worker's message surface, in the same thread. */
 export interface WorkerLike {
