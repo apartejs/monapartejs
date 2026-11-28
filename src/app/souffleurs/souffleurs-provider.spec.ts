@@ -749,6 +749,26 @@ describe('the GPU lost under the model (28/11, Nothing Phone (3a))', () => {
     expect(getSouffleurStatus().device).toBe('wasm');
   });
 
+  it('an Adreno GPU is not used: llama.cpp WebGPU is wrong, slower than the CPU and lost there', async () => {
+    vi.stubGlobal('navigator', {
+      gpu: {
+        requestAdapter: async () => ({ info: { vendor: 'qualcomm', architecture: 'adreno-8xx' } }),
+      },
+      language: 'fr',
+    });
+    const { detectComputeDevice } = await load();
+    expect(await detectComputeDevice()).toBe('wasm');
+  });
+
+  it('another GPU that describes itself keeps WebGPU', async () => {
+    vi.stubGlobal('navigator', {
+      gpu: { requestAdapter: async () => ({ info: { vendor: 'apple', architecture: 'metal-3' } }) },
+      language: 'fr',
+    });
+    const { detectComputeDevice } = await load();
+    expect(await detectComputeDevice()).toBe('webgpu');
+  });
+
   it('the key set by hand forces the CPU on a device whose GPU answers', async () => {
     withGpu();
     lsStore.set('bp.souffleurs.gpuLost', '1');

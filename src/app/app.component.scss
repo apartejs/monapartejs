@@ -1,6 +1,9 @@
 :host {
   display: block;
   height: 100vh;
+  /* The visible height on a phone: 100vh counts the area under Chrome's address bar, which pushed the composer
+   * off the screen (28/11, Nothing Phone (3a)). 100vh stays the fallback for a browser without dvh. */
+  height: 100dvh;
 }
 
 .shell {

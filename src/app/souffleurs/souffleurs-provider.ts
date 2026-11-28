@@ -175,6 +175,21 @@ export function __setEngineForTests(engine: EngineLike | null): void {
 }
 
 /** ACTUAL WebGPU detection (requestAdapter, not just `'gpu' in navigator`). */
+interface GpuAdapterLike {
+  info?: { vendor?: string; architecture?: string };
+}
+
+/**
+ * Qualcomm Adreno (28/11, Nothing Phone (3a), Chrome 158): llama.cpp's WebGPU backend computes wrong there
+ * (subgroup arithmetic after divergent control flow), runs LFM3 at half the CPU's speed with subgroups off
+ * (4.5 / 3.2 t/s against 10 / 6.6), and loses the device once a batch passes 64 tokens. The CPU is faster.
+ */
+function isAdreno(adapter: GpuAdapterLike): boolean {
+  const vendor = adapter.info?.vendor?.toLowerCase() ?? '';
+  const architecture = adapter.info?.architecture?.toLowerCase() ?? '';
+  return vendor.includes('qualcomm') || architecture.startsWith('adreno');
+}
+
 export async function detectComputeDevice(): Promise<ComputeDevice> {
   if (_device) return _device;
   try {
@@ -183,9 +198,11 @@ export async function detectComputeDevice(): Promise<ComputeDevice> {
     /* storage unavailable: ask the GPU */
   }
   try {
-    const gpu = (navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown> } }).gpu;
+    const gpu = (
+      navigator as Navigator & { gpu?: { requestAdapter(): Promise<GpuAdapterLike | null> } }
+    ).gpu;
     const adapter = gpu ? await gpu.requestAdapter() : null;
-    _device = adapter ? 'webgpu' : 'wasm';
+    _device = adapter && !isAdreno(adapter) ? 'webgpu' : 'wasm';
   } catch {
     _device = 'wasm';
   }
