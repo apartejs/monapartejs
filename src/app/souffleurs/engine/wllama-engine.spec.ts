@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CacheManager } from '@wllama/wllama';
 import type { MainToWorker, WorkerToMain } from '../worker-protocol';
 import type { LlamaTimings } from './llama-wire';
@@ -14,6 +14,7 @@ import {
   type CompletionOptions,
   type LoraScale,
   type SlotStore,
+  type WllamaHooks,
   type WllamaLike,
 } from './wllama-engine';
 
@@ -39,6 +40,12 @@ class FakeWllama implements WllamaLike {
   static saveError: Error | null = null;
   /** Holds a save open until the test releases it. */
   static saveGate: Promise<void> | null = null;
+  /**
+   * The WASM aborts at the next completion or save (wllama's `(ABORT) `), and every call after it answers
+   * `wllama has crashed`. With `gpu`, llama.cpp's WebGPU backend logs its loss first — only under a WebGPU load.
+   */
+  static crash: { at: 'completion' | 'save'; gpu: boolean } | null = null;
+  private dead = false;
 
   loads: { blobs: Blob[]; params: Record<string, unknown> }[] = [];
   completions: CompletionOptions[] = [];
@@ -49,8 +56,24 @@ class FakeWllama implements WllamaLike {
   restores: { idSlot: number; size: number; lora: LoraScale[] }[] = [];
   saves: number[] = [];
 
+  /** Plays the crash knob for one call: the first abort, or the dead module's answer after it. */
+  private crashes(at: 'completion' | 'save'): void {
+    if (this.dead) throw new Error('wllama has crashed, please reload the module');
+    const crash = FakeWllama.crash;
+    if (crash?.at !== at) return;
+    const onGpu = this.loads.at(-1)?.params['n_gpu_layers'] !== 0;
+    if (crash.gpu && !onGpu) return;
+    this.dead = true;
+    if (crash.gpu)
+      this.hooks?.onNativeLog(
+        "ggml_webgpu: Buffer map failed with status 4: Failed to execute 'mapAsync' on 'GPUBuffer': [Device] is lost.",
+      );
+    throw new Error('(ABORT) ');
+  }
+
   async saveSlot(idSlot: number): Promise<{ nTokens: number; data: Uint8Array }> {
     this.events.push('save');
+    this.crashes('save');
     if (FakeWllama.saveGate) await FakeWllama.saveGate;
     if (FakeWllama.saveError) throw FakeWllama.saveError;
     this.saves.push(idSlot);
@@ -71,6 +94,7 @@ class FakeWllama implements WllamaLike {
   constructor(
     private readonly chunks: () => string[],
     private readonly gate?: Promise<void>,
+    private readonly hooks?: WllamaHooks,
   ) {}
 
   async loadModel(blobs: Blob[], params: Record<string, unknown>): Promise<void> {
@@ -80,6 +104,7 @@ class FakeWllama implements WllamaLike {
 
   async createCompletion(opts: CompletionOptions): Promise<AsyncIterable<CompletionChunk>> {
     this.completions.push(opts);
+    this.crashes('completion');
     if (FakeWllama.completionError) throw FakeWllama.completionError;
     const chunks = this.chunks();
     const gate = this.gate;
@@ -100,6 +125,7 @@ class FakeWllama implements WllamaLike {
   async createChatCompletion(opts: Record<string, unknown>) {
     this.chats.push(opts);
     this.events.push('chat');
+    this.crashes('completion');
     if (opts['stream']) {
       const chunks = FakeWllama.chatStream;
       return (async function* () {
@@ -154,8 +180,8 @@ function setup(
   const instances: FakeWllama[] = [];
   const cache = new MemoryCache();
   const engine = new WllamaEngine({
-    createWllama: () => {
-      const w = new FakeWllama(chunks, gate);
+    createWllama: (hooks) => {
+      const w = new FakeWllama(chunks, gate, hooks);
       instances.push(w);
       return w;
     },
@@ -650,6 +676,132 @@ describe('WllamaEngine — failures and Stop', () => {
     send(prepare(1));
     await settled(1, 'error');
     expect(instances[0].exits).toBe(1);
+  });
+});
+
+describe('WllamaEngine — a crashed WASM, and the GPU lost under it (28/11, Nothing Phone (3a))', () => {
+  beforeEach(() => {
+    FakeWllama.loadError = null;
+    FakeWllama.completionError = null;
+    FakeWllama.saveError = null;
+    FakeWllama.finishReason = 'stop';
+    FakeWllama.crash = null;
+  });
+  afterEach(() => {
+    FakeWllama.crash = null;
+    FakeWllama.chatStream = [];
+  });
+
+  const onCpu = (w: FakeWllama) => w.loads.at(-1)?.params['n_gpu_layers'] === 0;
+
+  it('a crash on the CPU fails its turn in words, and the next turn loads the model again', async () => {
+    FakeWllama.crash = { at: 'completion', gpu: false };
+    const { instances, messages, settled, send } = setup();
+    send({ ...generate(1), device: 'wasm' });
+    const err = await settled(1, 'error');
+    expect((err as { message: string }).message).toMatch(/^le modèle s'est arrêté/);
+    expect(instances[0].exits).toBe(1);
+
+    FakeWllama.crash = null;
+    send({ ...generate(2), device: 'wasm' });
+    await settled(2, 'done');
+    expect(instances).toHaveLength(2);
+    expect(messages.some((m) => m.type === 'gpu-lost')).toBe(false);
+  });
+
+  it('WebGPU lost under a turn: the engine says so and runs that turn again on the CPU', async () => {
+    FakeWllama.crash = { at: 'completion', gpu: true };
+    const { instances, messages, settled, send } = setup();
+    send(generate(1));
+    await settled(1, 'done');
+
+    expect(messages.some((m) => m.type === 'error')).toBe(false);
+    expect(messages.filter((m) => m.type === 'gpu-lost')).toHaveLength(1);
+    expect(instances).toHaveLength(2);
+    expect(instances[0].exits).toBe(1);
+    expect(onCpu(instances[1])).toBe(true);
+    expect(messages.filter((m) => m.type === 'chunk').map((m) => m.delta)).toEqual([
+      'Bonjour',
+      ' !',
+    ]);
+  });
+
+  it('once the GPU was lost, a turn that still names WebGPU runs on the CPU, with no reload', async () => {
+    FakeWllama.crash = { at: 'completion', gpu: true };
+    const { instances, settled, send } = setup();
+    send(generate(1));
+    await settled(1, 'done');
+    send(generate(2));
+    await settled(2, 'done');
+
+    expect(instances).toHaveLength(2);
+    expect(instances[1].completions).toHaveLength(2);
+  });
+
+  it('a turn whose text already reached the page is not run again: it fails, the next one runs on the CPU', async () => {
+    FakeWllama.chatStream = [{ choices: [{ delta: { content: 'Bon' } }] }];
+    const { instances, messages, settled, send } = setup();
+    const chat = (id: number): MainToWorker => ({
+      type: 'chat',
+      id,
+      adapter: 'souffleur-chat',
+      device: 'webgpu',
+      messages: [{ role: 'user', content: 'Bonjour' }],
+      maxNewTokens: 64,
+      baseFile: BASE,
+      adapterFile: CHAT,
+    });
+    // the stream dies after its first chunk: the module is dead for whatever follows
+    const createChat = FakeWllama.prototype.createChatCompletion;
+    FakeWllama.prototype.createChatCompletion = async function (this: FakeWllama, opts) {
+      const stream = (await createChat.call(
+        this,
+        opts,
+      )) as unknown as AsyncIterable<ChatStreamChunk>;
+      const hooks = (this as unknown as { hooks?: WllamaHooks }).hooks;
+      return (async function* () {
+        yield* stream;
+        hooks?.onNativeLog('ggml_webgpu: [Device] is lost.');
+        throw new Error('(ABORT) ');
+      })() as never;
+    };
+    try {
+      send(chat(1));
+      const err = await settled(1, 'error');
+      expect((err as { message: string }).message).toMatch(/^le modèle s'est arrêté/);
+      expect(messages.filter((m) => m.type === 'gpu-lost')).toHaveLength(1);
+      expect(instances).toHaveLength(1);
+    } finally {
+      FakeWllama.prototype.createChatCompletion = createChat;
+    }
+    send(generate(2));
+    await settled(2, 'done');
+    expect(onCpu(instances[1])).toBe(true);
+  });
+
+  it('a crash while the warm-up is saved: the warm-up ends, the next turn loads again on the CPU', async () => {
+    FakeWllama.crash = { at: 'save', gpu: true };
+    FakeWllama.chatStream = [{ choices: [{ delta: { content: 'x' }, finish_reason: 'length' }] }];
+    const { instances, messages, settled, send } = setup(undefined, undefined, new MemorySlots());
+    send({
+      type: 'chat',
+      id: 1,
+      adapter: 'souffleur-chat',
+      device: 'webgpu',
+      messages: [{ role: 'system', content: 'S' }],
+      tools: [],
+      maxNewTokens: 1,
+      baseFile: BASE,
+      adapterFile: CHAT,
+      persist: true,
+    });
+    await settled(1, 'done');
+    expect(messages.filter((m) => m.type === 'gpu-lost')).toHaveLength(1);
+
+    send(generate(2));
+    await settled(2, 'done');
+    expect(instances).toHaveLength(2);
+    expect(onCpu(instances[1])).toBe(true);
   });
 });
 

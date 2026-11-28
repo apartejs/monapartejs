@@ -51,6 +51,22 @@ export const N_SLOTS = 2;
 /** Prompt tokens per llama.cpp batch: one ubatch (512), where wllama can abort. */
 export const N_BATCH = 512;
 
+/**
+ * wllama's words once its WASM aborted: `(ABORT) …` for the call that died, then this for every call after it. The
+ * module never comes back: only a new instance runs again.
+ */
+const CRASHED = /^\(ABORT\)|wllama has crashed/;
+
+/**
+ * What llama.cpp's WebGPU backend logs as it dies with the GPU (28/11, a Nothing Phone (3a) under Chrome: "ggml_webgpu:
+ * Buffer map failed … [Device] is lost", read back from a checkpoint of the cache). The abort itself says nothing.
+ */
+const GPU_LOST = /ggml_webgpu|device\] is lost/i;
+
+function isCrash(err: unknown): boolean {
+  return CRASHED.test(err instanceof Error ? err.message : String(err));
+}
+
 /** One tile per image, as the ONNX path did by default: multi-tile took 43–98 s on the M5. */
 export const IMAGE_MAX_TOKENS = 256;
 
@@ -124,8 +140,13 @@ export interface BlobCache {
   has(url: string): Promise<boolean>;
 }
 
+/** What an instance tells the engine beside its calls: llama.cpp's own log, where a lost GPU shows. */
+export interface WllamaHooks {
+  onNativeLog(text: string): void;
+}
+
 export interface EngineDeps {
-  createWllama(): WllamaLike;
+  createWllama(hooks: WllamaHooks): WllamaLike;
   cache: BlobCache;
   /** e.g. `https://huggingface.co/apartejs/aparte-souffleurs/resolve/main` */
   baseUrl: string;
@@ -191,6 +212,12 @@ export class WllamaEngine implements EngineLike {
   private running: AbortController | null = null;
   /** The message being handled, and whether a Stop reached it before its tokens started. */
   private current: { type: MainToWorker['type']; aborted: boolean } | null = null;
+  /** The message being handled has sent text or a call: a crash can no longer run it again unseen. */
+  private streamed = false;
+  /** llama.cpp's WebGPU backend died under the instance loaded last. */
+  private gpuFault = false;
+  /** The GPU was lost on this device: every request runs on the CPU from then on, whatever it names. */
+  private gpuLost = false;
 
   constructor(private readonly deps: EngineDeps) {}
 
@@ -213,7 +240,10 @@ export class WllamaEngine implements EngineLike {
     return true;
   }
 
-  private send: Send = (msg) => this.onmessage?.({ data: msg });
+  private send: Send = (msg) => {
+    if (msg.type === 'chunk' || msg.type === 'tool-start') this.streamed = true;
+    this.onmessage?.({ data: msg });
+  };
 
   /**
    * Puts a file in the cache without loading anything: prefetching the executors and the
@@ -234,7 +264,10 @@ export class WllamaEngine implements EngineLike {
   }
 
   private async handle(msg: Exclude<MainToWorker, { type: 'abort' }>): Promise<void> {
+    if (this.gpuLost && 'device' in msg && msg.device === 'webgpu')
+      msg = { ...msg, device: 'wasm' };
     this.current = { type: msg.type, aborted: false };
+    this.streamed = false;
     try {
       switch (msg.type) {
         case 'prepare':
@@ -275,10 +308,11 @@ export class WllamaEngine implements EngineLike {
             // Saved before the warm-up's `done`: the message behind it waits in the provider's queue, where a Stop
             // reaches it — not here, where it would land on the warm-up (6/11 review). A restored slot from which
             // llama.cpp could not resume (it read the whole prompt again) is replaced.
+            const device = msg.device;
             const onRead = kept
               ? async (timings?: LlamaTimings) => {
                   const readAgain = !!timings && timings.prompt_n > timings.cache_n;
-                  if (!kept.restored || readAgain) await this.keep(kept.key, msg.device);
+                  if (!kept.restored || readAgain) await this.keep(kept.key, device);
                 }
               : undefined;
             await this.chat(
@@ -321,11 +355,24 @@ export class WllamaEngine implements EngineLike {
           break;
       }
     } catch (err) {
+      const crashed = isCrash(err);
+      if (crashed) {
+        const device = 'device' in msg ? msg.device : null;
+        // The GPU lost under a request nobody has seen an answer of yet: it runs again, on the CPU now.
+        if ((await this.crashed(device)) && !this.streamed && !this.current?.aborted) {
+          await this.handle(msg);
+          return;
+        }
+      }
       if ('id' in msg) {
         this.send({
           type: 'error',
           id: msg.id,
-          message: err instanceof Error ? err.message : String(err),
+          message: crashed
+            ? "le modèle s'est arrêté en cours de route — renvoyez le message : il sera rechargé"
+            : err instanceof Error
+              ? err.message
+              : String(err),
         });
       }
     } finally {
@@ -337,6 +384,18 @@ export class WllamaEngine implements EngineLike {
     const current = this.loaded;
     this.loaded = null;
     await current?.wllama.exit();
+  }
+
+  /**
+   * The WASM aborted: the instance is dead (every call to it answers `wllama has crashed`), so it goes and the next
+   * request loads a new one. True when the GPU went with it — said once, and from then on the CPU runs everything.
+   */
+  private async crashed(device: ComputeDevice | null): Promise<boolean> {
+    await this.release().catch(() => undefined);
+    if (device !== 'webgpu' || !this.gpuFault || this.gpuLost) return false;
+    this.gpuLost = true;
+    this.send({ type: 'gpu-lost' });
+    return true;
   }
 
   /**
@@ -447,6 +506,7 @@ export class WllamaEngine implements EngineLike {
       await store.put(key, device, data);
     } catch (err) {
       console.warn('[souffleurs.engine] the warm-up could not be saved for the next start', err);
+      if (isCrash(err)) await this.crashed(device);
     }
   }
 
@@ -457,7 +517,12 @@ export class WllamaEngine implements EngineLike {
     mmproj: Blob | null,
     blobs: Blob[],
   ): Promise<WllamaLike> {
-    const wllama = this.deps.createWllama();
+    this.gpuFault = false;
+    const wllama = this.deps.createWllama({
+      onNativeLog: (text) => {
+        if (GPU_LOST.test(text)) this.gpuFault = true;
+      },
+    });
     try {
       await wllama.loadModel(mmproj ? [base, mmproj] : [base], {
         n_gpu_layers: gpuLayers(device),
@@ -817,10 +882,22 @@ function contextError(err: unknown): Error | null {
  * /assets/ (scripts/copy-wllama-assets.mjs) — nothing leaves the device, and it works
  * offline.
  */
-export function createWllama(): WllamaLike {
+export function createWllama(hooks: WllamaHooks): WllamaLike {
   // Folders named after their content (scripts/copy-wllama-assets.mjs): the service worker serves a .wasm cached by
   // an earlier deployment only to that deployment's code.
-  const wllama = new Wllama({ default: WLLAMA_ASSETS.wasm });
+  const watch =
+    (write: (...args: unknown[]) => void) =>
+    (...args: unknown[]) => {
+      hooks.onNativeLog(args.map(String).join(' '));
+      write(...args);
+    };
+  const logger = {
+    debug: console.debug.bind(console),
+    log: watch(console.log.bind(console)),
+    warn: watch(console.warn.bind(console)),
+    error: watch(console.error.bind(console)),
+  };
+  const wllama = new Wllama({ default: WLLAMA_ASSETS.wasm }, { logger });
   wllama.setCompat({ wasm: WLLAMA_ASSETS.compatWasm, worker: WLLAMA_ASSETS.compatWorker });
   return wllama as unknown as WllamaLike;
 }
